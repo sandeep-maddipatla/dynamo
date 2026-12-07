@@ -26,6 +26,11 @@ on:
         required: false
         type: string
         default: ''
+      heterogeneous_remote:
+        description: 'Also run the XPU heterogeneous P/D tests in the remote repo (vllm only); see xpu-heterogeneous-remote.yaml'
+        required: false
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       framework:
@@ -48,6 +53,15 @@ on:
         required: false
         type: string
         default: ''
+      heterogeneous_remote:
+        description: 'Also run the XPU heterogeneous P/D tests in the remote repo (vllm only); see xpu-heterogeneous-remote.yaml'
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      XPU_HETEROG_REMOTE_TOKEN:
+        description: 'Dispatch token for the remote heterogeneous tests; only read when heterogeneous_remote is true'
+        required: false
 
 env:
   FRAMEWORK: ${{ inputs.framework || 'vllm' }}
@@ -345,6 +359,22 @@ jobs:
           CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}"
           docker rm -f "${CONTAINER_ID_PREFIX}_pytest" 2>/dev/null || true
           echo "✓ Pytest container cleanup finished"
+
+  # ============================================================================
+  # XPU HETEROGENEOUS P/D TESTS (remote repo)
+  # ============================================================================
+  # Mixed XPU + NVIDIA clusters are not reachable from this repo's runners, so
+  # the tests run in a separate repository that owns that hardware. It builds
+  # its own XPU image from this commit; nothing here waits on build-xpu, so
+  # this runs alongside the local XPU jobs. See xpu-heterogeneous-remote.yaml.
+
+  heterog-remote:
+    if: inputs.heterogeneous_remote && (inputs.framework || 'vllm') == 'vllm'
+    uses: $/.github/workflows/xpu-heterogeneous-remote.yaml
+    with:
+      source_sha: ${{ inputs.source_ref || github.sha }}
+    secrets:
+      XPU_HETEROG_REMOTE_TOKEN: ${{ secrets.XPU_HETEROG_REMOTE_TOKEN }}
 
   # ============================================================================
   # CLEANUP (always runs)

@@ -78,6 +78,12 @@ jobs:
     with:
       framework: vllm
       pytest_markers: 'vllm and pre_merge and not multimodal'
+      # Also run the heterogeneous P/D tests in the remote repo that owns the
+      # mixed XPU + NVIDIA cluster; their result folds into xpu-status-check
+      # through this job. A repo without XPU_HETEROG_REMOTE_TOKEN skips them.
+      heterogeneous_remote: true
+    secrets:
+      XPU_HETEROG_REMOTE_TOKEN: ${{ secrets.XPU_HETEROG_REMOTE_TOKEN }}
 
   # ============================================================================
   # STATUS CHECK

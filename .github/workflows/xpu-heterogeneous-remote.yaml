@@ -1,0 +1,336 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: XPU-Heterogeneous-Remote
+
+# ============================================================================
+# Run the XPU heterogeneous P/D tests that live in ANOTHER repository, against
+# a commit of THIS one, and show their result here.
+# ============================================================================
+# The heterogeneous tests (XPU prefill + NVIDIA decode, and so on) need a
+# Kubernetes cluster with Intel XPU and NVIDIA nodes. That cluster, its
+# self-hosted runners and the test harness live in a separate repository (the
+# "remote", aung-san-i/dynamo by default). This workflow:
+#
+#   1. dispatches xpu-heterogeneous-remote.yaml in the remote, passing this
+#      repo, the commit under test and a unique correlation id;
+#   2. finds the run it started (by run id, or by the correlation id in the
+#      remote's run-name) and waits for it to finish;
+#   3. downloads the remote's xpu-heterog-remote-report artifact and puts its
+#      report.md in this job's summary, re-uploading the artifact here;
+#   4. passes or fails with the remote run's conclusion;
+#   5. cancels the remote run if this job is cancelled or times out, so a
+#      superseded push does not hold the remote's single hardware slot.
+#
+# The remote builds the XPU image from <this repo>@<sha> itself; nothing is
+# built on this side.
+#
+# ---------------------------------------------------------------------------
+# SETUP
+# ---------------------------------------------------------------------------
+#   secret XPU_HETEROG_REMOTE_TOKEN  Token that can dispatch workflows in the
+#                                    remote: a fine-grained PAT scoped to that
+#                                    one repo with Actions: read and write
+#                                    and Contents: read. For ai-dynamo/dynamo
+#                                    itself, a GitHub App installed on the
+#                                    remote is the better long-term choice
+#                                    (mint with actions/create-github-app-token).
+#                                    Unset => this job warns and passes, so a
+#                                    repo without the secret is not blocked.
+#   var XPU_HETEROG_REMOTE_REPO      Remote owner/repo. Default aung-san-i/dynamo.
+#   var XPU_HETEROG_REMOTE_REF       Branch of the remote to dispatch on.
+#                                    Default: the prototype branch; switch to
+#                                    main once the remote side has merged.
+#
+# The remote also has to allow this repo: it checks source_repository against
+# its XPU_REMOTE_SOURCE_REPOSITORIES variable.
+#
+# ---------------------------------------------------------------------------
+# CONTRACT WITH THE REMOTE (keep in step with its xpu-heterogeneous-remote.yaml)
+# ---------------------------------------------------------------------------
+#   inputs:   source_repository, source_sha, correlation_id, source_run_url,
+#             source_pr_number, build_nvidia_image, gpu_tag
+#   run-name: contains "[<correlation_id>]"
+#   artifact: xpu-heterog-remote-report => report.json (schema 1), report.md
+#   verdict:  the remote run's conclusion
+
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: 'Commit of this repo to test. Empty = the calling commit.'
+        required: false
+        type: string
+        default: ''
+      pr_number:
+        description: 'PR number, for display in the remote. Empty = parsed from a pull-request/N ref.'
+        required: false
+        type: string
+        default: ''
+      build_nvidia_image:
+        description: "'true' => the remote also builds the NVIDIA image from source_sha"
+        required: false
+        type: string
+        default: 'false'
+      timeout_minutes:
+        description: 'Give up (and cancel the remote run) after this long. Includes time queued behind other remote runs.'
+        required: false
+        type: number
+        default: 330
+    secrets:
+      XPU_HETEROG_REMOTE_TOKEN:
+        required: false
+    outputs:
+      remote_run_url:
+        description: 'URL of the remote run'
+        value: ${{ jobs.heterog-remote.outputs.remote_run_url }}
+      conclusion:
+        description: 'Remote run conclusion, or "not-configured"'
+        value: ${{ jobs.heterog-remote.outputs.conclusion }}
+  # For trying the round trip without a PR.
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: 'Commit of this repo to test (SHA or branch). Empty = the selected branch head.'
+        required: false
+        type: string
+        default: ''
+      build_nvidia_image:
+        description: "'true' => the remote also builds the NVIDIA image"
+        required: false
+        type: choice
+        options: ['false', 'true']
+        default: 'false'
+      timeout_minutes:
+        description: 'Give up (and cancel the remote run) after this many minutes'
+        required: false
+        type: number
+        default: 330
+
+permissions:
+  contents: read
+
+env:
+  REMOTE_REPO: ${{ vars.XPU_HETEROG_REMOTE_REPO || 'aung-san-i/dynamo' }}
+  # TODO: drop the fallback to main once the remote side is merged there.
+  REMOTE_REF: ${{ vars.XPU_HETEROG_REMOTE_REF || 'ci/xpu-heterog-remote-trigger' }}
+  REMOTE_WORKFLOW: xpu-heterogeneous-remote.yaml
+  REPORT_ARTIFACT: xpu-heterog-remote-report
+  POLL_SECONDS: '60'
+
+jobs:
+  heterog-remote:
+    name: XPU heterogeneous (remote)
+    # GitHub-hosted: this job only calls the API and waits, so it must not hold
+    # one of this repo's XPU runners for hours.
+    runs-on: ubuntu-24.04
+    # Above inputs.timeout_minutes, so the wait loop's own deadline fires first
+    # and cancels the remote run cleanly. 360 is the hosted-runner maximum.
+    timeout-minutes: 350
+    outputs:
+      remote_run_url: ${{ steps.dispatch.outputs.run_url }}
+      conclusion: ${{ steps.wait.outputs.conclusion || steps.config.outputs.conclusion }}
+    env:
+      GH_TOKEN: ${{ secrets.XPU_HETEROG_REMOTE_TOKEN }}
+    steps:
+      - name: Resolve configuration
+        id: config
+        env:
+          INPUT_SHA: ${{ inputs.source_sha }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          CALLER_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::warning::XPU_HETEROG_REMOTE_TOKEN is not set; skipping the remote XPU heterogeneous tests."
+            {
+              echo "### ⏭️ XPU heterogeneous tests not run"
+              echo "Secret \`XPU_HETEROG_REMOTE_TOKEN\` is not set in ${GITHUB_REPOSITORY}, so ${REMOTE_REPO} was not asked to test this commit."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "conclusion=not-configured" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # The remote insists on a full SHA so a moving branch cannot change
+          # what it tests. Resolve anything else (a branch, a short SHA) here,
+          # with this repo's own token.
+          sha="${INPUT_SHA:-${GITHUB_SHA}}"
+          if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            sha="$(GH_TOKEN="${CALLER_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}" --jq .sha)"
+          fi
+
+          pr="${INPUT_PR}"
+          if [[ -z "${pr}" && "${GITHUB_REF_NAME}" =~ ^pull-request/([0-9]+)$ ]]; then
+            pr="${BASH_REMATCH[1]}"
+          fi
+
+          # Unique per attempt: a re-run must not pick up the previous attempt's
+          # remote run. The remote allows only [A-Za-z0-9._-].
+          corr="${GITHUB_REPOSITORY//\//.}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          {
+            echo "enabled=true"
+            echo "sha=${sha}"
+            echo "pr=${pr}"
+            echo "correlation_id=${corr}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Testing ${GITHUB_REPOSITORY}@${sha} (PR '${pr}') on ${REMOTE_REPO}@${REMOTE_REF}, correlation id ${corr}"
+
+      - name: Dispatch the remote run
+        id: dispatch
+        if: steps.config.outputs.enabled == 'true'
+        env:
+          SHA: ${{ steps.config.outputs.sha }}
+          PR: ${{ steps.config.outputs.pr }}
+          CORR: ${{ steps.config.outputs.correlation_id }}
+          BUILD_NVIDIA: ${{ inputs.build_nvidia_image || 'false' }}
+        run: |
+          set -euo pipefail
+          self_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          args=(
+            -X POST "repos/${REMOTE_REPO}/actions/workflows/${REMOTE_WORKFLOW}/dispatches"
+            -f "ref=${REMOTE_REF}"
+            -f "inputs[source_repository]=${GITHUB_REPOSITORY}"
+            -f "inputs[source_sha]=${SHA}"
+            -f "inputs[correlation_id]=${CORR}"
+            -f "inputs[source_run_url]=${self_url}"
+            -f "inputs[source_pr_number]=${PR}"
+            -f "inputs[build_nvidia_image]=${BUILD_NVIDIA}"
+          )
+
+          # return_run_details makes the API answer with the new run's id.
+          # Should it be rejected, dispatch without it and find the run by
+          # correlation id instead.
+          run_id=""
+          if resp="$(gh api "${args[@]}" -F return_run_details=true 2>dispatch.err)"; then
+            if [[ -n "${resp}" ]]; then
+              run_id="$(jq -r '.workflow_run_id // empty' <<<"${resp}" 2>/dev/null || true)"
+            fi
+          else
+            echo "::warning::Dispatch with return_run_details failed ($(cat dispatch.err)); retrying without it"
+            gh api "${args[@]}"
+          fi
+
+          if [[ -z "${run_id}" ]]; then
+            echo "Run id not returned; looking for run-name containing [${CORR}]"
+            for _ in $(seq 1 30); do
+              run_id="$(gh api "repos/${REMOTE_REPO}/actions/workflows/${REMOTE_WORKFLOW}/runs?event=workflow_dispatch&branch=${REMOTE_REF}&per_page=50" \
+                --jq "[.workflow_runs[] | select(.display_title | contains(\"[${CORR}]\")) | .id] | first // empty")"
+              [[ -n "${run_id}" ]] && break
+              sleep 10
+            done
+          fi
+          if [[ -z "${run_id}" ]]; then
+            echo "::error::Dispatched ${REMOTE_WORKFLOW} on ${REMOTE_REPO}@${REMOTE_REF} but could not find the run for correlation id ${CORR}"
+            exit 1
+          fi
+
+          run_url="${GITHUB_SERVER_URL}/${REMOTE_REPO}/actions/runs/${run_id}"
+          echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
+          echo "run_url=${run_url}" >> "$GITHUB_OUTPUT"
+          echo "Remote run: ${run_url}"
+          {
+            echo "### 🛰️ XPU heterogeneous tests dispatched"
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            printf '| Remote run | %s |\n' "${run_url}"
+            printf '| Tested commit | `%s@%s` |\n' "${GITHUB_REPOSITORY}" "${SHA}"
+            printf '| Remote workflow | `%s` on `%s@%s` |\n' "${REMOTE_WORKFLOW}" "${REMOTE_REPO}" "${REMOTE_REF}"
+            printf '| Correlation id | `%s` |\n' "${CORR}"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Wait for the remote run
+        id: wait
+        if: steps.dispatch.outputs.run_id != ''
+        env:
+          RUN_ID: ${{ steps.dispatch.outputs.run_id }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes || 330 }}
+        run: |
+          set -uo pipefail
+          deadline=$(( $(date +%s) + TIMEOUT_MINUTES * 60 ))
+          last=""
+          errors=0
+          while :; do
+            if state="$(gh api "repos/${REMOTE_REPO}/actions/runs/${RUN_ID}" --jq '"\(.status) \(.conclusion // "")"')"; then
+              errors=0
+            else
+              # A transient API failure must not fail a multi-hour wait.
+              errors=$(( errors + 1 ))
+              if (( errors >= 10 )); then
+                echo "::error::Lost contact with the remote run after 10 consecutive API failures"
+                exit 1
+              fi
+              state="${last}"
+            fi
+            read -r status conclusion <<<"${state}"
+            if [[ "${state}" != "${last}" ]]; then
+              echo "$(date -u +%H:%M:%S) remote run ${RUN_ID}: ${status} ${conclusion}"
+              last="${state}"
+            fi
+            if [[ "${status}" == "completed" ]]; then
+              echo "conclusion=${conclusion}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if (( $(date +%s) >= deadline )); then
+              echo "::error::Remote run still ${status} after ${TIMEOUT_MINUTES} minutes; cancelling it"
+              gh run cancel "${RUN_ID}" -R "${REMOTE_REPO}" || true
+              echo "conclusion=timed_out" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            sleep "${POLL_SECONDS}"
+          done
+
+      - name: Collect the remote report
+        if: always() && steps.wait.outputs.conclusion != ''
+        env:
+          RUN_ID: ${{ steps.dispatch.outputs.run_id }}
+          RUN_URL: ${{ steps.dispatch.outputs.run_url }}
+          CONCLUSION: ${{ steps.wait.outputs.conclusion }}
+        run: |
+          set -uo pipefail
+          mkdir -p remote-report
+          if gh run download "${RUN_ID}" -R "${REMOTE_REPO}" -n "${REPORT_ARTIFACT}" -D remote-report; then
+            cat remote-report/report.md >> "$GITHUB_STEP_SUMMARY"
+            # Failed jobs straight into the log, so a reader of this job does
+            # not have to open the remote run to see what broke.
+            jq -r '.jobs[] | select(.conclusion == "failure") | "::error title=Remote XPU heterogeneous job failed::\(.name): \(.url)"' \
+              remote-report/report.json 2>/dev/null || true
+          else
+            echo "::warning::Remote run produced no ${REPORT_ARTIFACT} artifact"
+            {
+              echo "### XPU heterogeneous tests: ${CONCLUSION}"
+              echo "No report artifact; see ${RUN_URL}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the remote report
+        if: always() && hashFiles('remote-report/report.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: ${{ env.REPORT_ARTIFACT }}-${{ github.run_attempt }}
+          path: remote-report/
+          retention-days: 14
+
+      - name: Verdict
+        if: steps.dispatch.outputs.run_id != ''
+        env:
+          CONCLUSION: ${{ steps.wait.outputs.conclusion }}
+          RUN_URL: ${{ steps.dispatch.outputs.run_url }}
+        run: |
+          if [[ "${CONCLUSION}" != "success" ]]; then
+            echo "::error::Remote XPU heterogeneous run ${CONCLUSION:-did not finish}: ${RUN_URL}"
+            exit 1
+          fi
+          echo "✅ Remote XPU heterogeneous run succeeded: ${RUN_URL}"
+
+      # The remote serializes every run on one hardware slot and never cancels
+      # on its own, so an abandoned run would make every later one wait.
+      # PR-XPU cancels in-progress runs on a new push, which lands here.
+      - name: Cancel the remote run
+        if: cancelled() && steps.dispatch.outputs.run_id != ''
+        env:
+          RUN_ID: ${{ steps.dispatch.outputs.run_id }}
+        run: gh run cancel "${RUN_ID}" -R "${REMOTE_REPO}" || true
