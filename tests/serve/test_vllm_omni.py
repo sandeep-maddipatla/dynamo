@@ -49,6 +49,8 @@ vllm_dir = os.environ.get("VLLM_DIR") or os.path.join(
     WORKSPACE_DIR, "examples/backends/vllm"
 )
 
+_NOT_XPU = detect_target_device() != "xpu"
+
 
 @dataclass
 class VLLMOmniConfig(EngineConfig):
@@ -65,6 +67,7 @@ vllm_omni_configs = {
         script_args=["--model", "nvidia/Cosmos3-Edge", "--no-guardrails"],
         marks=[
             pytest.mark.gpu_1,
+            pytest.mark.xpu_1,
             pytest.mark.post_merge,
             pytest.mark.installs_extra_dependencies,
             pytest.mark.timeout(1200),
@@ -197,6 +200,7 @@ vllm_omni_configs = {
         ],
         marks=[
             pytest.mark.gpu_1,
+            pytest.mark.xpu_1,
             pytest.mark.post_merge,
             pytest.mark.timeout(1200),
             pytest.mark.installs_extra_dependencies,
@@ -297,9 +301,8 @@ vllm_omni_configs = {
             # --kv-cache-memory-bytes nor --gpu-memory-utilization can cap the
             # footprint from the CLI. Both VRAM markers are therefore omitted:
             # the H200 number is card-relative, not a portable requirement.
-            # Re-enable once per-stage memory overrides are plumbed through
-            # omni's _build_omni_kwargs, then re-profile on a 24 GiB card.
-            pytest.mark.skip(
+            pytest.mark.skipif(
+                _NOT_XPU,
                 reason="Audex peaked at 117.6 GiB on 1x H200; the shipped stage "
                 "config sizes stages as a fraction of total device memory and "
                 "the worker cannot cap it, so it exceeds CI capacity (24GB)"
@@ -334,10 +337,7 @@ vllm_omni_configs = {
     # Known flake (post-merge): URL check fails after 600s with "StageDiffusionProc
     # died during handshake (exit code 143)" — the diffusion child process is
     # SIGTERM'd before the handshake completes. Bumping the timeout will not fix this;
-    # needs investigation of why StageDiffusionProc is dying. On XPU, this
-    # currently manifests as `RuntimeError: level_zero backend failed with error:
-    # 20 (UR_RESULT_ERROR_DEVICE_LOST)`, so skip the XPU variant until the
-    # backend path is stabilized.
+    # needs investigation of why StageDiffusionProc is dying.
     "omni_t2v": VLLMOmniConfig(
         name="omni_t2v",
         directory=vllm_dir,
@@ -349,6 +349,7 @@ vllm_omni_configs = {
         ],
         marks=[
             pytest.mark.gpu_1,
+            pytest.mark.xpu_1,
             pytest.mark.post_merge,
             pytest.mark.timeout(1200),
             pytest.mark.profiled_vram_gib(16.8),  # actual profiled peak with kv-bytes
